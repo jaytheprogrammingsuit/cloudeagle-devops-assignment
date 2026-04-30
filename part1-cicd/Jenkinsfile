@@ -1,0 +1,215 @@
+pipeline {
+
+    agent { label 'docker-agent' }
+
+    parameters {
+        choice(name: 'DEPLOY_ENV', choices: ['auto', 'qa', 'staging', 'prod'], description: 'Override deploy env')
+        string(name: 'ROLLBACK_TAG', defaultValue: '', description: 'Image tag to rollback to (skips build)')
+    }
+
+    environment {
+        APP_NAME          = 'sync-service'
+        GCP_PROJECT       = 'cloudeagle-prod'
+        ARTIFACT_REGISTRY = 'us-central1-docker.pkg.dev/cloudeagle-prod/sync-service'
+        IMAGE_TAG         = "${env.GIT_COMMIT?.take(7) ?: 'unknown'}"
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+
+        stage('Resolve Environment') {
+            steps {
+                script {
+                    if (params.DEPLOY_ENV != 'auto') {
+                        env.TARGET_ENV = params.DEPLOY_ENV
+                    } else if (env.GIT_BRANCH == 'develop') {
+                        env.TARGET_ENV = 'qa'
+                    } else if (env.GIT_BRANCH?.startsWith('release/')) {
+                        env.TARGET_ENV = 'staging'
+                    } else if (env.TAG_NAME?.startsWith('v')) {
+                        env.TARGET_ENV = 'prod'
+                    } else {
+                        env.TARGET_ENV = 'pr-check'
+                    }
+                    echo "Target: ${env.TARGET_ENV} | Image: ${env.IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build') {
+            when { expression { params.ROLLBACK_TAG == '' } }
+            steps {
+                sh 'mvn clean package -DskipTests --batch-mode -q'
+            }
+            post {
+                success { archiveArtifacts artifacts: 'target/*.jar', fingerprint: true }
+            }
+        }
+
+        stage('Test') {
+            when { expression { params.ROLLBACK_TAG == '' } }
+            steps {
+                sh 'mvn test --batch-mode -q'
+            }
+            post {
+                always { junit 'target/surefire-reports/**/*.xml' }
+            }
+        }
+
+        stage('Docker Build & Push') {
+            when {
+                allOf {
+                    expression { params.ROLLBACK_TAG == '' }
+                    expression { env.TARGET_ENV != 'pr-check' }
+                }
+            }
+            steps {
+                script {
+                    def image = "${env.ARTIFACT_REGISTRY}/${env.APP_NAME}:${env.IMAGE_TAG}"
+                    sh """
+                        gcloud auth configure-docker us-central1-docker.pkg.dev -q
+                        docker build -t ${image} .
+                        docker push ${image}
+                    """
+                    env.DEPLOY_IMAGE = image
+                }
+            }
+        }
+
+        stage('Approval — Prod') {
+            when { expression { env.TARGET_ENV == 'prod' } }
+            steps {
+                input message: "Deploy ${env.IMAGE_TAG} to production?", ok: 'Deploy'
+            }
+        }
+
+        stage('Deploy') {
+            when { expression { env.TARGET_ENV != 'pr-check' } }
+            steps {
+                script {
+                    def image = params.ROLLBACK_TAG != '' ?
+                        "${env.ARTIFACT_REGISTRY}/${env.APP_NAME}:${params.ROLLBACK_TAG}" :
+                        env.DEPLOY_IMAGE
+
+                    def vmHost = ['qa': '10.0.1.10', 'staging': '10.0.2.10', 'prod': '10.0.3.10'][env.TARGET_ENV]
+
+                    if (env.TARGET_ENV == 'prod') {
+                        // Blue/Green for prod - new container starts on port 8081,
+                        // nginx flips traffic to it, old container on 8080 stops after drain
+                        sshagent(credentials: ["ssh-${env.TARGET_ENV}"]) {
+                            sh """
+                                ssh -o StrictHostKeyChecking=no deploy@${vmHost} '
+                                    export MONGODB_URI=\$(gcloud secrets versions access latest --secret=mongodb-uri-prod)
+
+                                    echo "Starting GREEN container on port 8081..."
+                                    docker pull ${image}
+                                    docker stop ${env.APP_NAME}-green 2>/dev/null || true
+                                    docker rm   ${env.APP_NAME}-green 2>/dev/null || true
+                                    docker run -d \\
+                                        --name ${env.APP_NAME}-green \\
+                                        --restart unless-stopped \\
+                                        -e SPRING_PROFILES_ACTIVE=prod \\
+                                        -e MONGODB_URI="\$MONGODB_URI" \\
+                                        -p 8081:8080 \\
+                                        ${image}
+
+                                    echo "Waiting for GREEN to be healthy..."
+                                    sleep 20
+                                    curl -sf http://localhost:8081/actuator/health | grep -q '"status":"UP"'
+
+                                    echo "Flipping nginx to GREEN..."
+                                    sudo sed -i "s/proxy_pass http:\\/\\/localhost:8080/proxy_pass http:\\/\\/localhost:8081/" /etc/nginx/conf.d/sync-service.conf
+                                    sudo nginx -s reload
+
+                                    echo "Draining and stopping BLUE..."
+                                    sleep 15
+                                    docker stop ${env.APP_NAME}-blue 2>/dev/null || true
+                                    docker rm   ${env.APP_NAME}-blue 2>/dev/null || true
+
+                                    docker rename ${env.APP_NAME}-green ${env.APP_NAME}-blue
+                                '
+                            """
+                        }
+                    } else {
+                        // Recreate for qa/staging — downtime is acceptable
+                        sshagent(credentials: ["ssh-${env.TARGET_ENV}"]) {
+                            sh """
+                                ssh -o StrictHostKeyChecking=no deploy@${vmHost} '
+                                    export MONGODB_URI=\$(gcloud secrets versions access latest --secret=mongodb-uri-${env.TARGET_ENV})
+                                    docker pull ${image}
+                                    docker stop ${env.APP_NAME} 2>/dev/null || true
+                                    docker rm   ${env.APP_NAME} 2>/dev/null || true
+                                    docker run -d \\
+                                        --name ${env.APP_NAME} \\
+                                        --restart unless-stopped \\
+                                        -e SPRING_PROFILES_ACTIVE=${env.TARGET_ENV} \\
+                                        -e MONGODB_URI="\$MONGODB_URI" \\
+                                        -p 8080:8080 \\
+                                        ${image}
+                                '
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Health Check') {
+            when { expression { env.TARGET_ENV != 'pr-check' } }
+            steps {
+                script {
+                    def endpoints = [
+                        'qa':      'http://10.0.1.10:8080',
+                        'staging': 'http://10.0.2.10:8080',
+                        'prod':    'https://api.cloudeagle.io'
+                    ]
+                    def host = endpoints[env.TARGET_ENV]
+                    retry(3) {
+                        sh """
+                            sleep 15
+                            curl -sf ${host}/actuator/health | grep -q '"status":"UP"'
+                        """
+                    }
+                    env.LAST_STABLE_TAG = env.IMAGE_TAG
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            slackSend channel: '#deployments',
+                      color: 'good',
+                      message: "✅ ${env.APP_NAME} deployed to ${env.TARGET_ENV} — `${env.IMAGE_TAG}` (<${env.BUILD_URL}|build #${env.BUILD_NUMBER}>)"
+        }
+        failure {
+            slackSend channel: '#deployments',
+                      color: 'danger',
+                      message: "❌ ${env.APP_NAME} deploy failed on ${env.TARGET_ENV} — <${env.BUILD_URL}|build #${env.BUILD_NUMBER}>"
+
+            script {
+                if (env.STAGE_NAME == 'Health Check' && env.LAST_STABLE_TAG) {
+                    build job: env.JOB_NAME, wait: false, parameters: [
+                        string(name: 'DEPLOY_ENV',   value: env.TARGET_ENV),
+                        string(name: 'ROLLBACK_TAG', value: env.LAST_STABLE_TAG)
+                    ]
+                }
+            }
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
